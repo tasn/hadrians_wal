@@ -934,8 +934,9 @@ fn wal_lists_sealed_fragment_paths() -> crate::Result<()> {
 
 /// Recovery with `RecoveryMode::SkipCorrupted`
 mod skip_corrupted {
-    use super::*;
     use test_log::test;
+
+    use super::*;
 
     /// Flips a byte inside the first occurrence of `needle` in the fragment file
     fn corrupt_bytes(path: &std::path::Path, needle: &[u8]) -> std::io::Result<()> {
@@ -1291,4 +1292,52 @@ fn open_empty_folder_returns_error() -> crate::Result<()> {
     let dir = tempdir()?;
     assert!(Wal::builder().open(dir.path()).is_err());
     Ok(())
+}
+
+mod varint {
+    use proptest::prelude::*;
+    use varint_rs::VarintWriter;
+
+    use crate::fragment_reader::read_u64_varint;
+
+    proptest! {
+        /// Decodes everything the writer encodes
+        #[test]
+        fn round_trip(value in any::<u64>(), trailing in prop::collection::vec(any::<u8>(), 0..4)) {
+            let mut bytes = Vec::new();
+            bytes.write_u64_varint(value).unwrap();
+            let len = bytes.len();
+            bytes.extend(trailing);
+
+            let mut reader = bytes.as_slice();
+            prop_assert_eq!(Some(value), read_u64_varint(&mut reader).unwrap());
+
+            // NOTE: Stops right after the varint
+            prop_assert_eq!(bytes.len() - len, reader.len());
+        }
+
+        /// Never panics on garbage, and never reads more than 10 bytes
+        #[test]
+        fn garbage(bytes in prop::collection::vec(any::<u8>(), 0..16)) {
+            let mut reader = bytes.as_slice();
+
+            match read_u64_varint(&mut reader) {
+                Ok(_) => prop_assert!(bytes.len() - reader.len() <= 10),
+                Err(error) => prop_assert_eq!(std::io::ErrorKind::UnexpectedEof, error.kind()),
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_overlong_and_overflowing() {
+        // NOTE: u64::MAX is the largest 10-byte varint
+        let max = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
+        assert_eq!(Some(u64::MAX), read_u64_varint(&mut &max[..]).unwrap());
+
+        let overflowing = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02];
+        assert_eq!(None, read_u64_varint(&mut &overflowing[..]).unwrap());
+
+        let overlong = [0x80; 11];
+        assert_eq!(None, read_u64_varint(&mut &overlong[..]).unwrap());
+    }
 }

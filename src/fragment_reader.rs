@@ -8,7 +8,6 @@ use std::io::{BufReader, Read};
 use std::path::Path;
 
 use byteorder::{ReadBytesExt, LE};
-use varint_rs::VarintReader;
 
 use crate::builder::{NameStrategy, RecoveryMode};
 use crate::checksum::ChecksummedReader;
@@ -82,6 +81,7 @@ impl FragmentReader {
         self.id
     }
 
+    #[expect(clippy::too_many_lines)]
     fn decode_next_record(&mut self) -> crate::Result<Option<Frame>> {
         let mut header = [0; 4];
 
@@ -126,7 +126,9 @@ impl FragmentReader {
             reader.read_u64::<LE>()?
         } else {
             // NOTE: The header checksum is not verified yet, so the delta may be garbage
-            let Some(seqno) = reader.read_u64_varint()?.checked_add(self.base_seqno) else {
+            let Some(seqno) =
+                read_u64_varint(&mut reader)?.and_then(|delta| delta.checked_add(self.base_seqno))
+            else {
                 log::trace!(
                     "WAL fragment #{} ends at an invalid record after position {} (seqno overflow)",
                     self.id,
@@ -140,7 +142,14 @@ impl FragmentReader {
 
         let expected_hash = reader.read_u64::<LE>()?;
 
-        let payload_len = reader.read_u64_varint()?;
+        let Some(payload_len) = read_u64_varint(&mut reader)? else {
+            log::trace!(
+                "WAL fragment #{} ends at an invalid record after position {} (invalid payload length)",
+                self.id,
+                self.last_valid_pos,
+            );
+            return Ok(None);
+        };
 
         #[expect(
             clippy::cast_possible_truncation,
@@ -237,6 +246,33 @@ impl FragmentReader {
             fragment_id: self.id,
         })))
     }
+}
+
+/// Reads a LEB128 varint, returns `None` if it is longer than a `u64` varint can be
+/// (10 bytes) or does not fit into a `u64`
+///
+/// NOTE: The bytes may be garbage, which `varint_rs` does not handle (it never stops reading
+/// and overflows the shift)
+pub fn read_u64_varint(reader: &mut impl Read) -> std::io::Result<Option<u64>> {
+    let mut value = 0;
+
+    for i in 0..10 {
+        let byte = reader.read_u8()?;
+        let bits = u64::from(byte & 0x7F);
+
+        // NOTE: The 10th byte only holds the highest bit of a u64
+        if i == 9 && bits > 1 {
+            return Ok(None);
+        }
+
+        value |= bits << (7 * i);
+
+        if byte & 0x80 == 0 {
+            return Ok(Some(value));
+        }
+    }
+
+    Ok(None)
 }
 
 impl Iterator for FragmentReader {

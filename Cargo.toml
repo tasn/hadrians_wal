@@ -22,5 +22,6 @@ varint-rs = "2.2.1"
 xxhash-rust = { version = "0.8.19", features = ["xxh3"] }
 
 [dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
 tempfile = "3.27.0"
 test-log = "0.2.21"
