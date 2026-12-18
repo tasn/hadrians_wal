@@ -1,0 +1,25 @@
+[package]
+name = "hwal-libfuzzer"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+hwal = { path = "../.." }
+libfuzzer-sys = "0.4"
+tempfile = "3.27.0"
+
+[[bin]]
+name = "recover"
+path = "fuzz_targets/recover.rs"
+test = false
+doc = false
+bench = false
+
+# NOTE: Not part of any parent workspace
+[workspace]
+members = ["."]
