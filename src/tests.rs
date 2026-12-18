@@ -217,6 +217,7 @@ fn too_large_payload_len_ends_fragment() -> crate::Result<()> {
 /// Payloads above the limit cannot be appended, because recovery would discard them
 #[test]
 #[cfg(target_pointer_width = "64")]
+#[cfg_attr(miri, ignore = "allocates 1 GiB")]
 #[expect(clippy::cast_possible_truncation)]
 fn append_rejects_too_large_payload() -> crate::Result<()> {
     let dir = tempdir()?;

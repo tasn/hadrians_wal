@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", miri)))]
 pub fn fsync_directory<P: AsRef<Path>>(path: P) -> std::io::Result<()> {
     let path = path.as_ref();
 
@@ -19,8 +19,8 @@ pub fn fsync_directory<P: AsRef<Path>>(path: P) -> std::io::Result<()> {
     })
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", miri))]
 pub fn fsync_directory<P: AsRef<Path>>(_path: P) -> std::io::Result<()> {
-    // Cannot fsync directory on Windows
+    // Cannot fsync directory on Windows (nor in Miri)
     Ok(())
 }
