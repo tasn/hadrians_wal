@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use hwal::DurabilityLevel::SyncAll;
+use hwal::DurabilityLevel::{Buffer, SyncAll};
 use hwal::Wal;
 use tempfile::tempdir;
 
@@ -131,6 +131,103 @@ fn recover_twice() -> hwal::Result<()> {
 
     let (_, recovered) = open_and_recover(dir.path(), 0)?;
     assert_eq!(vec![b"0".to_vec(), b"1".to_vec(), b"2".to_vec()], recovered);
+
+    Ok(())
+}
+
+/// Recovering again after appending (synced or not) must not lose or duplicate records
+///
+/// KNOWN BUG: `recover` reads the fragments from disk, but does not flush the write buffer
+/// first. `finish` then truncates the active fragment to the last record on disk and resets
+/// the seqno, and the buffered record is written there later, with a seqno that the next
+/// appended record reuses. Every later recovery fails with `SequenceGap`, so the whole WAL
+/// cannot be recovered anymore.
+///
+/// This is the same problem as in `append_without_recover_does_not_overwrite`: the write
+/// position and seqno of a `Wal` are only valid right after a recovery was finished (or after
+/// `create_new`), but nothing enforces that.
+///
+/// Possible fixes:
+///
+/// 1. Make `recover` flush the write buffer first (`DurabilityLevel::Buffer` is enough), and
+///    make `append` (and `rotate`) fail with an error until a recovery was finished after
+///    `open`. Small change, keeps the API.
+/// 2. Make it impossible in the API: `Builder::open` returns the `Recovery` (or a type that
+///    can only be recovered), and `Recovery::finish` returns the `Wal`. Then a `Wal` that can
+///    be written to has always been recovered, and `recover` on a `Wal` goes away (or becomes
+///    a read-only replay).
+#[test_log::test]
+#[ignore = "known bug: recover() does not flush the write buffer, so the next record reuses a \
+            seqno and the WAL cannot be recovered anymore (see the doc comment for possible fixes)"]
+fn recover_again_after_appending() -> hwal::Result<()> {
+    let dir = tempdir()?;
+
+    {
+        let mut wal = Wal::builder().create_new(dir.path())?;
+        wal.append(b"0")?;
+    }
+
+    let mut wal = Wal::builder().open(dir.path())?;
+    assert_eq!(vec![b"0".to_vec()], recover_all(&mut wal)?);
+
+    wal.append(b"1")?;
+    wal.flush(SyncAll)?;
+    assert_eq!(vec![b"0".to_vec(), b"1".to_vec()], recover_all(&mut wal)?);
+
+    // NOTE: Only buffered
+    wal.append(b"2")?;
+    wal.flush(Buffer)?;
+    wal.append(b"3")?;
+
+    let recovered = recover_all(&mut wal)?;
+
+    wal.append(b"4")?;
+    wal.flush(SyncAll)?;
+    drop(wal);
+
+    let (_, after) = open_and_recover(dir.path(), 0)?;
+    assert_eq!(recovered.len() + 1, after.len(), "should not lose records");
+    assert_eq!(
+        vec![
+            b"0".to_vec(),
+            b"1".to_vec(),
+            b"2".to_vec(),
+            b"3".to_vec(),
+            b"4".to_vec(),
+        ],
+        after,
+    );
+
+    Ok(())
+}
+
+/// Appending to an opened WAL without recovering it first must not destroy its records
+///
+/// KNOWN BUG: `open` sets the writer to the start of the active fragment, with seqno 0 and an
+/// active size of 0 (only `Recovery::finish` sets them right), so `append` overwrites the
+/// existing records. See `recover_again_after_appending` for the cause and possible fixes.
+#[test_log::test]
+#[ignore = "known bug: append() before recovering overwrites the existing records \
+            (see `recover_again_after_appending` for possible fixes)"]
+fn append_without_recover_does_not_overwrite() -> hwal::Result<()> {
+    let dir = tempdir()?;
+
+    {
+        let mut wal = Wal::builder().create_new(dir.path())?;
+        wal.append(b"existing record")?;
+    }
+
+    {
+        let mut wal = Wal::builder().open(dir.path())?;
+
+        // NOTE: Refusing to append (an error) would be fine, too
+        if wal.append(b"new").is_ok() {
+            wal.flush(SyncAll)?;
+        }
+    }
+
+    let (_, recovered) = open_and_recover(dir.path(), 0)?;
+    assert_eq!(Some(&b"existing record".to_vec()), recovered.first());
 
     Ok(())
 }
