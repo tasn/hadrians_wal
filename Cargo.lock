@@ -157,6 +157,7 @@ name = "hwal"
 version = "0.1.0"
 dependencies = [
  "byteorder-lite",
+ "libc",
  "log",
  "proptest",
  "tempfile",
