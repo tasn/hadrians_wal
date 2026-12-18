@@ -112,6 +112,66 @@ fn recover_all(path: &Path) -> hwal::Result<Vec<Vec<u8>>> {
     Ok(recovered)
 }
 
+/// A large append fails halfway (part of the frame is written), then writes work again
+///
+/// KNOWN BUG: `append` writes the frame header and payload into the `BufWriter`. If writing
+/// fails halfway (disk full, `EIO`, ...), part of the frame is already in the file (or still in
+/// the write buffer), but `active_size` and the seqno are not advanced. The next `append` (and
+/// `flush(SyncAll)`) succeeds and writes its frame right after the partial one. On recovery,
+/// the partial frame is an invalid record, so the fragment ends there, and every record after
+/// it is lost, although its append and sync succeeded.
+///
+/// Possible fixes:
+///
+/// 1. Poison the WAL: after any I/O error in `append`, `flush` or `rotate`, refuse all further
+///    writes (e.g. `Error::Poisoned`), so the caller has to reopen and recover (which cuts off
+///    the partial frame). Simple and safe; this is what most databases do, especially after
+///    an `fsync` error, as the kernel may have dropped the dirty pages already ("fsyncgate"),
+///    so retrying a failed `fsync` can wrongly succeed.
+/// 2. Rewind: on a write error, drop the write buffer, truncate the active fragment back to
+///    `active_size` (the end of the last complete frame) and seek there, so the WAL can go on.
+///    Keeps the WAL available after transient errors (e.g. disk full), but is more complex,
+///    and the rewind itself can fail; `fsync` errors should still poison (see 1.).
+#[test_log::test]
+#[ignore = "known bug: a failed append leaves a partial frame behind, so the records appended \
+            after it are lost on recovery (see the doc comment for possible fixes)"]
+fn append_after_failed_write_is_not_lost() -> hwal::Result<()> {
+    let _lock = LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = tempdir()?;
+
+    let mut wal = Wal::builder().create_new(dir.path())?;
+    wal.append(b"before")?;
+    wal.flush(SyncAll)?;
+
+    let mut acknowledged = vec![b"before".to_vec()];
+
+    {
+        let Some(_limit) = FileSizeLimit::set(wal.active_fragment_size() + 1_000) else {
+            return Ok(());
+        };
+
+        // NOTE: Larger than the write buffer, so it is written right away
+        let result = wal.append(&[0xAB; 64 * 1_024]);
+        assert!(
+            result.is_err(),
+            "append should fail past the file size limit"
+        );
+    }
+
+    // NOTE: The WAL may refuse any further writes (that is fine), but if it accepts a record,
+    // the record must be recovered
+    if wal.append(b"after").is_ok() && wal.flush(SyncAll).is_ok() {
+        acknowledged.push(b"after".to_vec());
+    }
+    drop(wal);
+
+    assert_eq!(acknowledged, recover_all(dir.path())?);
+
+    Ok(())
+}
+
 /// Flushing buffered records fails, then works again
 #[test_log::test]
 fn flush_after_failed_flush_keeps_records() -> hwal::Result<()> {
